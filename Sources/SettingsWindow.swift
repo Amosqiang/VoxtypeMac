@@ -26,7 +26,7 @@ struct SettingsWindowView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Voxtype 设置")
                             .font(.system(size: 15, weight: .semibold))
-                        Text("本地离线普通话语音输入 · SenseVoice-Small")
+                        Text("本地离线中英混输 · Qwen3-ASR-1.7B (MLX Metal)")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
@@ -168,8 +168,9 @@ struct SettingsWindowView: View {
                                 .font(.system(size: 12.5))
                             Spacer()
                             Picker("", selection: $state.language) {
-                                Text("普通话 (zh)").tag("zh")
-                                Text("中英自动 (auto)").tag("auto")
+                                Text("中英自动").tag("auto")
+                                Text("中文").tag("zh")
+                                Text("英文").tag("en")
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()

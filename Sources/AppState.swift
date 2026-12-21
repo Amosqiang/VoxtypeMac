@@ -104,7 +104,18 @@ final class AppState: ObservableObject {
     private init() {
         self.hotkeyScheme = HotkeyScheme(rawValue: defaults.string(forKey: "hotkeyScheme") ?? "") ?? .dualOption
         self.hudPosition = HudPosition(rawValue: defaults.string(forKey: "hudPosition") ?? "") ?? .topNotch
-        self.language = defaults.string(forKey: "language") ?? "zh"
+        if defaults.integer(forKey: "qwen3MigratedVersion") < 1 {
+            let storedLang = defaults.string(forKey: "language")
+            if storedLang == nil || storedLang == "zh" {
+                self.language = "auto"
+                defaults.set("auto", forKey: "language")
+            } else {
+                self.language = storedLang!
+            }
+            defaults.set(1, forKey: "qwen3MigratedVersion")
+        } else {
+            self.language = defaults.string(forKey: "language") ?? "auto"
+        }
         self.selectedMicUID = defaults.string(forKey: "selectedMicUID") ?? ""
         self.idleUnloadMinutes = defaults.object(forKey: "idleUnloadMinutes") == nil ? 10 : defaults.integer(forKey: "idleUnloadMinutes")
         self.removeFillers = defaults.object(forKey: "removeFillers") == nil ? true : defaults.bool(forKey: "removeFillers")

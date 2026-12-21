@@ -1,9 +1,12 @@
 # Build artifacts & app bundle
 build/
 dist/
+.build/
+.swiftpm/
 
-# Downloaded third-party binaries & ONNX models (>100 MB, fetch via scripts/setup_deps.sh)
+# Downloaded third-party binaries & models (>100 MB, fetch via scripts/setup_deps.sh)
 vendor/
+*.safetensors
 
 # macOS & editor clutter
 .DS_Store

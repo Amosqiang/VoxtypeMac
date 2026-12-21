@@ -7,8 +7,10 @@ struct TextCleaner {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return "" }
 
-        // 1. Strip any residual SenseVoice control tags like <|zh|><|NEUTRAL|><|Speech|>
+        // 1. Strip any residual SenseVoice or Qwen3-ASR control tags
         text = replaceRegex(text, pattern: #"<\|[^|]+\|>"#, with: "")
+        text = replaceRegex(text, pattern: #"^language\s+[A-Za-z]+<asr_text>\s*"#, with: "")
+        text = replaceRegex(text, pattern: #"<asr_text>"#, with: "")
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if removeFillers {
@@ -29,7 +31,8 @@ struct TextCleaner {
             text = replaceRegex(text, pattern: #"^(?:呃+|嗯+|啊+)(?=[\u{4e00}-\u{9fff}])"#, with: "")
 
             // 4. Remove mid-sentence pause fillers surrounded by punctuation/spaces
-            let midIsolatedPattern = #"([，,、。！？\s])(?:呃+|嗯+|啊+|哦+|噢+|诶+|那个|就是说|就是|然后呢|对吧)[，,、\s]+"#
+            // (Keep "那个" untouched here to avoid accidentally stripping demonstrative pronouns.)
+            let midIsolatedPattern = #"([，,、。！？\s])(?:呃+|嗯+|啊+|哦+|噢+|诶+|就是说|然后呢)[，,、\s]+"#
             for _ in 0..<3 {
                 let next = replaceRegex(text, pattern: midIsolatedPattern, with: "$1")
                 if next == text { break }

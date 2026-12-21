@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let state = AppState.shared
     private let recorder = AudioRecorder()
-    private let engine = SenseVoiceEngine()
+    private let engine = Qwen3ASREngine()
     private let hud = HudOverlay()
     private let hotkeyManager = HotkeyManager()
     private let historyWindow = HistoryWindowController()
@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isTranscribing = false
     private var currentTriggerModeLabel = "push_to_talk"
     private var idleUnloadTimer: Timer?
+    private var pendingStopWorkItem: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -209,9 +210,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quickMenu.addItem(schemeParent)
 
         // Language submenu
-        let langParent = NSMenuItem(title: "识别语言：\(state.language == "zh" ? "普通话" : "中英自动")", action: nil, keyEquivalent: "")
+        let langLabel: String
+        switch state.language {
+        case "zh": langLabel = "中文优先"
+        case "en": langLabel = "纯英文"
+        default: langLabel = "中英自动"
+        }
+        let langParent = NSMenuItem(title: "识别语言：\(langLabel)", action: nil, keyEquivalent: "")
         let langSub = NSMenu()
-        for (code, label) in [("zh", "普通话优先 (zh)"), ("auto", "中英混合自动 (auto)")] {
+        for (code, label) in [
+            ("auto", "中英混合自动 (推荐)"),
+            ("zh", "中文优先 (Chinese)"),
+            ("en", "纯英文 (English)")
+        ] {
             let item = NSMenuItem(title: label, action: #selector(selectLanguage(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = code
@@ -324,8 +335,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.onHudPositionChanged = { [weak self] pos in
             self?.hud.position = pos
         }
-        state.onLanguageChanged = { [weak self] _ in
-            self?.loadModel()
+        state.onLanguageChanged = { [weak self] lang in
+            self?.engine.setLanguage(lang)
         }
         state.onIdleUnloadChanged = { [weak self] _ in
             self?.scheduleIdleUnload()
@@ -351,7 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.startRecording(kind: kind)
         }
         hotkeyManager.onStopRecording = { [weak self] in
-            self?.stopRecordingAndTranscribe()
+            self?.scheduleStopRecording()
         }
         hotkeyManager.onCancelRecording = { [weak self] silent in
             self?.cancelRecording(silent: silent)
@@ -360,25 +371,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func loadModel() {
-        guard let resourceURL = Bundle.main.resourceURL else {
-            state.engineStatus = .error("缺少资源目录")
-            hud.show(.notice("找不到应用资源目录"))
-            return
-        }
-        let modelDir = resourceURL.appendingPathComponent("model")
-        let modelPath = modelDir.appendingPathComponent("model.int8.onnx").path
-        let tokensPath = modelDir.appendingPathComponent("tokens.txt").path
-
-        guard FileManager.default.fileExists(atPath: modelPath),
-              FileManager.default.fileExists(atPath: tokensPath) else {
+        guard let modelDir = Qwen3ASREngine.resolveModelDirectory() else {
             state.engineStatus = .error("缺少模型文件")
-            hud.show(.notice("缺少 SenseVoice 模型"))
+            hud.show(.notice("请先运行 scripts/setup_deps.sh 下载模型"))
+            VoxtypeLogger.shared.log("Qwen3-ASR-1.7B-4bit model not found in Application Support or bundle")
             return
         }
 
         state.engineStatus = .loading
         hud.show(.loading)
-        engine.configureAndLoad(modelPath: modelPath, tokensPath: tokensPath, language: state.language, threads: 4) { [weak self] result in
+        engine.configureAndLoad(modelDir: modelDir, language: state.language) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .success:
@@ -394,6 +396,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startRecording(kind: RecordingTriggerKind) {
+        pendingStopWorkItem?.cancel()
+        pendingStopWorkItem = nil
+
         guard !isTranscribing else {
             hotkeyManager.syncRecordingStopped()
             return
@@ -440,11 +445,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func cancelRecording(silent: Bool) {
+        pendingStopWorkItem?.cancel()
+        pendingStopWorkItem = nil
         _ = recorder.stop()
         state.engineStatus = engine.isLoaded ? .ready : .standby
         updateStatusBarIcon(state: state.engineStatus)
         hud.show(.hidden)
         scheduleIdleUnload()
+    }
+
+    private func scheduleStopRecording() {
+        pendingStopWorkItem?.cancel()
+        pendingStopWorkItem = nil
+
+        if currentTriggerModeLabel == "push_to_talk" {
+            // Delay stop by 110ms so trailing English consonants still in the audio buffer are captured
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingStopWorkItem = nil
+                self.stopRecordingAndTranscribe()
+            }
+            pendingStopWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: item)
+        } else {
+            stopRecordingAndTranscribe()
+        }
     }
 
     private func stopRecordingAndTranscribe() {
