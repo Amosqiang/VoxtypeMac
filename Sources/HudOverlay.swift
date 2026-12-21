@@ -201,6 +201,7 @@ final class HudOverlay {
     private var hideWorkItem: DispatchWorkItem?
     private var showWorkItem: DispatchWorkItem?
     private var animTimer: Timer?
+    private var displayToken: UInt64 = 0
 
     init() {
         let rect = NSRect(x: 0, y: 0, width: 126, height: 32)
@@ -244,34 +245,50 @@ final class HudOverlay {
     }
 
     func updateAudioLevel(_ level: Float) {
-        waveView.pushLevel(level)
+        if Thread.isMainThread {
+            waveView.pushLevel(level)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.waveView.pushLevel(level)
+            }
+        }
     }
 
     func show(_ state: HudState, delay: TimeInterval = 0) {
-        showWorkItem?.cancel()
-        showWorkItem = nil
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
+        let runOnMain: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.showWorkItem?.cancel()
+            self.showWorkItem = nil
+            self.hideWorkItem?.cancel()
+            self.hideWorkItem = nil
+            self.displayToken &+= 1
 
-        if position == .hidden {
-            if case .notice = state {
-                // Still allow critical notices briefly
+            if self.position == .hidden {
+                if case .notice = state {
+                    // Still allow critical notices briefly
+                } else {
+                    self.fadeOut()
+                    return
+                }
+            }
+
+            let apply: () -> Void = { [weak self] in
+                self?.applyState(state)
+            }
+
+            if delay > 0 {
+                let item = DispatchWorkItem(block: apply)
+                self.showWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
             } else {
-                fadeOut()
-                return
+                apply()
             }
         }
 
-        let apply: () -> Void = { [weak self] in
-            self?.applyState(state)
-        }
-
-        if delay > 0 {
-            let item = DispatchWorkItem(block: apply)
-            showWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        if Thread.isMainThread {
+            runOnMain()
         } else {
-            apply()
+            DispatchQueue.main.async(execute: runOnMain)
         }
     }
 
@@ -331,7 +348,9 @@ final class HudOverlay {
 
     private func layoutPill(width: CGFloat, height: CGFloat) {
         let mouseLoc = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
+        let screen = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -1, dy: -1).contains(mouseLoc) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
         guard let screen = screen else { return }
 
         if position == .bottom {
@@ -362,16 +381,29 @@ final class HudOverlay {
                 panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
             }
         }
+
+        let boundsRect = NSRect(x: 0, y: 0, width: width, height: height)
+        bgView.frame = boundsRect
+        waveView.frame = boundsRect
+        waveView.needsDisplay = true
     }
 
     private func present() {
+        displayToken &+= 1
+        // Explicitly cancel any in-flight fade-out animation so alphaValue never gets pulled back to 0!
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            panel.animator().alphaValue = 1.0
+        }
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
     }
 
     private func scheduleHide(after seconds: TimeInterval) {
+        let token = displayToken
         let item = DispatchWorkItem { [weak self] in
-            self?.fadeOut()
+            guard let self = self, self.displayToken == token else { return }
+            self.fadeOut()
         }
         hideWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
@@ -379,20 +411,23 @@ final class HudOverlay {
 
     private func fadeOut() {
         stopAnim()
+        displayToken &+= 1
+        let token = displayToken
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.16
             panel.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
-            if self?.panel.alphaValue == 0.0 {
-                self?.panel.orderOut(nil)
-            }
+            guard let self = self, self.displayToken == token else { return }
+            self.panel.orderOut(nil)
         })
     }
 
     private func startAnim() {
-        animTimer = Timer.scheduledTimer(withTimeInterval: 0.035, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.035, repeats: true) { [weak self] _ in
             self?.waveView.tickPhase()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        animTimer = timer
     }
 
     private func stopAnim() {
