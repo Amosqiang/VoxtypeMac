@@ -1,0 +1,14 @@
+# Build artifacts & app bundle
+build/
+dist/
+
+# Downloaded third-party binaries & ONNX models (>100 MB, fetch via scripts/setup_deps.sh)
+vendor/
+
+# macOS & editor clutter
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+*.log
