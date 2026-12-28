@@ -13,6 +13,12 @@ struct TextCleaner {
         text = replaceRegex(text, pattern: #"<asr_text>"#, with: "")
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // 1b. Drop Qwen3-ASR system-prompt leaks (e.g. echoing "Technical terms: Claude, Anthropic, ..." on silence)
+        if isHotwordPromptLeak(text) {
+            VoxtypeLogger.shared.log("Dropped Qwen3-ASR hotword prompt leak: \(text.prefix(120))")
+            return ""
+        }
+
         if removeFillers {
             // 2. Collapse obvious stutters first so repeated fillers like "那个那个" collapse cleanly
             text = replaceRegex(text, pattern: #"([\u{4e00}-\u{9fff}])\1{2,}"#, with: "$1")
@@ -51,6 +57,49 @@ struct TextCleaner {
         }
 
         return text
+    }
+
+    /// Detects when Qwen3-ASR echoes its system hotword context verbatim or dumps a comma-separated list of dictionary terms.
+    static func isHotwordPromptLeak(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let lower = trimmed.lowercased()
+        let leakPrefixes = ["technical terms:", "vocabulary:", "hotwords:"]
+        if leakPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return true
+        }
+
+        if let context = DictionaryStore.shared.buildHotwordContext() {
+            let ctxLower = context.lowercased()
+            let ctxBody = ctxLower
+                .replacingOccurrences(of: "technical terms:", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ctxBody.isEmpty && (lower == ctxLower || lower == ctxBody) {
+                return true
+            }
+        }
+
+        // Heuristic: comma-separated list with no Chinese prose made mostly of enabled dictionary targets
+        let hasCJK = trimmed.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        guard !hasCJK && trimmed.contains(",") else { return false }
+
+        let enabledTargets = Set(
+            DictionaryStore.shared.rules
+                .filter { $0.enabled }
+                .map { $0.target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        guard !enabledTargets.isEmpty else { return false }
+
+        let parts = trimmed
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard parts.count >= 4 else { return false }
+
+        let matchCount = parts.filter { enabledTargets.contains($0) }.count
+        return Double(matchCount) / Double(parts.count) >= 0.65
     }
 
     private static func normalizePunctuation(_ input: String) -> String {

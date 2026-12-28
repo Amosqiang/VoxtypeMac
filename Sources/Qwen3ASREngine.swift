@@ -177,7 +177,7 @@ final class Qwen3ASREngine {
 
             var segments: [String] = []
             for chunk in chunks {
-                guard !chunk.isEmpty else { continue }
+                guard Self.hasLikelySpeech(chunk, sampleRate: sampleRate) else { continue }
                 var padded: [Float] = []
                 padded.reserveCapacity(chunk.count + padCount * 2)
                 padded.append(contentsOf: silencePad)
@@ -263,14 +263,53 @@ final class Qwen3ASREngine {
         }
     }
 
+    /// Checks whether audio likely contains human speech rather than silence, hiss, or a single tap/click.
+    static func hasLikelySpeech(_ samples: [Float], sampleRate: Int = 16000) -> Bool {
+        guard samples.count >= 1600 else { return false }
+
+        var peak: Float = 0
+        var totalSumSq: Double = 0
+        let frameSize = max(1, sampleRate / 20) // 50ms frame
+        var activeFrames = 0
+        var idx = 0
+
+        while idx < samples.count {
+            let end = min(samples.count, idx + frameSize)
+            var frameSumSq: Double = 0
+            for i in idx..<end {
+                let s = samples[i]
+                let a = abs(s)
+                if a > peak { peak = a }
+                let d = Double(s)
+                frameSumSq += d * d
+            }
+            totalSumSq += frameSumSq
+            let frameRMS = sqrt(frameSumSq / Double(end - idx))
+            if frameRMS >= 0.008 {
+                activeFrames += 1
+            }
+            idx = end
+        }
+
+        let overallRMS = sqrt(totalSumSq / Double(samples.count))
+        guard peak >= 0.015 else { return false }
+        return overallRMS >= 0.003 || activeFrames >= 2
+    }
+
     /// Boosts quiet recordings so soft English unvoiced consonants (/θ/, /s/, /k/, /t/) remain clear.
     private static func applyLightweightAGC(_ samples: [Float]) -> [Float] {
+        guard !samples.isEmpty else { return samples }
         var peak: Float = 0
+        var sumSq: Double = 0
         for s in samples {
             let a = abs(s)
             if a > peak { peak = a }
+            let d = Double(s)
+            sumSq += d * d
         }
-        guard peak >= 0.015 && peak < 0.28 else {
+        let rms = sqrt(sumSq / Double(samples.count))
+        // Never amplify pure background hiss / silence
+        guard peak >= 0.015 && peak < 0.28 && rms >= 0.003 else {
             return samples
         }
         let gain = min(Float(6.0), Float(0.42) / peak)

@@ -483,8 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let peak = samples.reduce(Float(0)) { max($0, abs($1)) }
-        if peak < 0.004 {
+        guard Qwen3ASREngine.hasLikelySpeech(samples, sampleRate: 16000) else {
             state.engineStatus = engine.isLoaded ? .ready : .standby
             updateStatusBarIcon(state: state.engineStatus)
             hud.show(.hidden)
