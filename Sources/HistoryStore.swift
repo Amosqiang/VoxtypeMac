@@ -9,12 +9,56 @@ struct TranscriptEntry: Codable, Identifiable {
     let inferMs: Int
     let language: String
     let mode: String
+
+    // Backward-compatible optional diagnostic & flywheel metadata (nil on legacy 479 entries)
+    let peakDb: Float?
+    let rmsDb: Float?
+    let noiseFloorDb: Float?
+    let agcGainDb: Float?
+    let frontmostApp: String?
+    let hotwordSnapshot: [String]?
+    let modelVariant: String?
+    var correctedText: String?
+
+    init(id: UUID,
+         timestamp: Date,
+         text: String,
+         rawText: String,
+         durationSec: Double,
+         inferMs: Int,
+         language: String,
+         mode: String,
+         peakDb: Float? = nil,
+         rmsDb: Float? = nil,
+         noiseFloorDb: Float? = nil,
+         agcGainDb: Float? = nil,
+         frontmostApp: String? = nil,
+         hotwordSnapshot: [String]? = nil,
+         modelVariant: String? = nil,
+         correctedText: String? = nil) {
+        self.id = id
+        self.timestamp = timestamp
+        self.text = text
+        self.rawText = rawText
+        self.durationSec = durationSec
+        self.inferMs = inferMs
+        self.language = language
+        self.mode = mode
+        self.peakDb = peakDb
+        self.rmsDb = rmsDb
+        self.noiseFloorDb = noiseFloorDb
+        self.agcGainDb = agcGainDb
+        self.frontmostApp = frontmostApp
+        self.hotwordSnapshot = hotwordSnapshot
+        self.modelVariant = modelVariant
+        self.correctedText = correctedText
+    }
 }
 
 final class HistoryStore {
     static let shared = HistoryStore()
 
-    private let fileURL: URL
+    private let fileURL: URL?
     private(set) var entries: [TranscriptEntry] = []
     var onChange: (() -> Void)?
 
@@ -26,25 +70,62 @@ final class HistoryStore {
         load()
     }
 
-    func add(text: String,
+    /// Isolated initializer for unit tests.
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        load()
+    }
+
+    @discardableResult
+    func add(id: UUID = UUID(),
+             text: String,
              rawText: String,
              durationSec: Double,
              inferMs: Int,
              language: String,
-             mode: String) {
+             mode: String,
+             peakDb: Float? = nil,
+             rmsDb: Float? = nil,
+             noiseFloorDb: Float? = nil,
+             agcGainDb: Float? = nil,
+             frontmostApp: String? = nil,
+             hotwordSnapshot: [String]? = nil,
+             modelVariant: String? = nil,
+             correctedText: String? = nil) -> TranscriptEntry {
         let entry = TranscriptEntry(
-            id: UUID(),
+            id: id,
             timestamp: Date(),
             text: text,
             rawText: rawText,
             durationSec: durationSec,
             inferMs: inferMs,
             language: language,
-            mode: mode
+            mode: mode,
+            peakDb: peakDb,
+            rmsDb: rmsDb,
+            noiseFloorDb: noiseFloorDb,
+            agcGainDb: agcGainDb,
+            frontmostApp: frontmostApp,
+            hotwordSnapshot: hotwordSnapshot,
+            modelVariant: modelVariant,
+            correctedText: correctedText
         )
         entries.insert(entry, at: 0)
         save()
         onChange?()
+        return entry
+    }
+
+    /// Records a user-verified correction without mutating the original `text` or `rawText`.
+    @discardableResult
+    func updateCorrection(id: UUID, correctedText: String) -> TranscriptEntry? {
+        let trimmed = correctedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return nil }
+        entries[idx].correctedText = trimmed.isEmpty ? nil : trimmed
+        let updated = entries[idx]
+        save()
+        onChange?()
+        return updated
     }
 
     func delete(id: UUID) {
@@ -62,7 +143,10 @@ final class HistoryStore {
     func filtered(by query: String) -> [TranscriptEntry] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return entries }
-        return entries.filter { $0.text.localizedCaseInsensitiveContains(q) }
+        return entries.filter {
+            $0.text.localizedCaseInsensitiveContains(q)
+                || ($0.correctedText?.localizedCaseInsensitiveContains(q) ?? false)
+        }
     }
 
     func exportMarkdown(items: [TranscriptEntry]) -> String {
@@ -75,6 +159,10 @@ final class HistoryStore {
             lines.append("### \(timeStr) (\(dur) · \(item.inferMs)ms)")
             lines.append("")
             lines.append(item.text)
+            if let corr = item.correctedText, !corr.isEmpty {
+                lines.append("")
+                lines.append("> 修正参考：\(corr)")
+            }
             lines.append("")
         }
         return lines.joined(separator: "\n")
@@ -96,7 +184,7 @@ final class HistoryStore {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL) else { return }
+        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let decoded = try? decoder.decode([TranscriptEntry].self, from: data) {
@@ -105,6 +193,7 @@ final class HistoryStore {
     }
 
     private func save() {
+        guard let fileURL else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
         encoder.dateEncodingStrategy = .iso8601

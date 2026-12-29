@@ -99,9 +99,9 @@ struct SettingsWindowView: View {
                                         }
                                         .buttonStyle(.plain)
 
-                                        Text(rule.aliases)
+                                        Text(rule.aliases.isEmpty ? "仅热词" : rule.aliases)
                                             .font(.system(size: 11.5))
-                                            .foregroundStyle(rule.enabled ? .primary : .tertiary)
+                                            .foregroundStyle(rule.enabled ? (rule.aliases.isEmpty ? .tertiary : .primary) : .tertiary)
                                             .lineLimit(1)
                                             .truncationMode(.tail)
 

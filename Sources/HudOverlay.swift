@@ -254,7 +254,7 @@ final class HudOverlay {
         }
     }
 
-    func show(_ state: HudState, delay: TimeInterval = 0) {
+    func show(_ state: HudState, delay: TimeInterval = 0, noticeDuration: TimeInterval = 1.7) {
         let runOnMain: () -> Void = { [weak self] in
             guard let self = self else { return }
             self.showWorkItem?.cancel()
@@ -273,7 +273,7 @@ final class HudOverlay {
             }
 
             let apply: () -> Void = { [weak self] in
-                self?.applyState(state)
+                self?.applyState(state, noticeDuration: noticeDuration)
             }
 
             if delay > 0 {
@@ -292,7 +292,7 @@ final class HudOverlay {
         }
     }
 
-    private func applyState(_ state: HudState) {
+    private func applyState(_ state: HudState, noticeDuration: TimeInterval = 1.7) {
         stopAnim()
 
         switch state {
@@ -342,7 +342,7 @@ final class HudOverlay {
             layoutPill(width: w, height: 28)
             noticeLabel.frame = NSRect(x: 12, y: 6, width: w - 24, height: 16)
             present()
-            scheduleHide(after: 1.7)
+            scheduleHide(after: noticeDuration)
         }
     }
 

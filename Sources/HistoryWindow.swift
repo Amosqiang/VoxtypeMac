@@ -5,10 +5,16 @@ struct HistoryWindowView: View {
     @ObservedObject var state: AppState
     var onExport: ([TranscriptEntry]) -> Void
 
+    @State private var editingEntry: TranscriptEntry? = nil
+    @State private var correctionDraft: String = ""
+
     private var filteredEntries: [TranscriptEntry] {
         let q = state.historySearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return state.entries }
-        return state.entries.filter { $0.text.localizedCaseInsensitiveContains(q) }
+        return state.entries.filter {
+            $0.text.localizedCaseInsensitiveContains(q)
+                || ($0.correctedText?.localizedCaseInsensitiveContains(q) ?? false)
+        }
     }
 
     var body: some View {
@@ -83,6 +89,9 @@ struct HistoryWindowView: View {
             }
         }
         .frame(minWidth: 520, minHeight: 380)
+        .sheet(item: $editingEntry) { entry in
+            correctionSheet(for: entry)
+        }
     }
 
     private func historyRow(_ entry: TranscriptEntry) -> some View {
@@ -101,7 +110,49 @@ struct HistoryWindowView: View {
                     .background(Color.primary.opacity(0.05))
                     .clipShape(Capsule())
 
+                if let appName = entry.frontmostApp, !appName.isEmpty {
+                    Text(appName)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.04))
+                        .clipShape(Capsule())
+                        .lineLimit(1)
+                }
+
+                if let rmsDb = entry.rmsDb {
+                    Text(String(format: "%.0fdB", rmsDb))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                }
+
+                if entry.correctedText != nil {
+                    Text("已标记")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.green)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+
                 Spacer()
+
+                Button(action: {
+                    correctionDraft = entry.correctedText ?? entry.text
+                    editingEntry = entry
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "pencil")
+                        Text("修正")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("修正并标记样本（同步归档本地音频以便后续 A/B 基准测试）")
 
                 Button(action: { copyEntry(entry) }) {
                     HStack(spacing: 3) {
@@ -112,6 +163,7 @@ struct HistoryWindowView: View {
                     .foregroundStyle(state.copiedEntryId == entry.id ? Color.green : Color.secondary)
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, 4)
 
                 Button(action: { HistoryStore.shared.delete(id: entry.id) }) {
                     Image(systemName: "trash")
@@ -127,6 +179,21 @@ struct HistoryWindowView: View {
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let corrected = entry.correctedText, !corrected.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.green)
+                        .padding(.top, 2)
+                    Text(corrected)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(12)
         .background(Color.primary.opacity(0.04))
@@ -135,6 +202,57 @@ struct HistoryWindowView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Color.primary.opacity(0.07), lineWidth: 0.75)
         )
+    }
+
+    private func correctionSheet(for entry: TranscriptEntry) -> some View {
+        let hasAudio = AudioCacheStore.shared.hasCachedAudio(for: entry.id)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("修正并标记样本")
+                .font(.system(size: 15, weight: .semibold))
+
+            Text(hasAudio
+                 ? "将保存参考真值并将对应本地音频归档至 AudioCache/flagged/，用于后续准确率 A/B 基准。"
+                 : "该记录暂无本地缓存音频（旧记录或已轮转），仍会保存参考真值 correctedText。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            Text("原识别结果：\(entry.text)")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(3)
+
+            TextEditor(text: $correctionDraft)
+                .font(.system(size: 13))
+                .frame(minHeight: 90, maxHeight: 160)
+                .padding(4)
+                .background(Color.primary.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+                )
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    editingEntry = nil
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button("保存并标记") {
+                    let trimmed = correctionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let updated = HistoryStore.shared.updateCorrection(id: entry.id, correctedText: trimmed),
+                       !trimmed.isEmpty {
+                        AudioCacheStore.shared.flagCorrectedEntry(updated, correctedText: trimmed)
+                    }
+                    editingEntry = nil
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .frame(width: 440)
     }
 
     private func formatTime(_ date: Date) -> String {
@@ -146,7 +264,7 @@ struct HistoryWindowView: View {
     private func copyEntry(_ entry: TranscriptEntry) {
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(entry.text, forType: .string)
+        pb.setString(entry.correctedText ?? entry.text, forType: .string)
         state.copiedEntryId = entry.id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             if state.copiedEntryId == entry.id { state.copiedEntryId = nil }

@@ -3,39 +3,78 @@ import Foundation
 
 struct DictionaryRule: Codable, Identifiable, Equatable {
     let id: UUID
-    /// Comma-separated misrecognized variants, e.g. "拉斯特,ru,ra"
+    /// Comma-separated misrecognized variants, e.g. "拉斯特,拉斯的"
     var aliases: String
     /// Canonical replacement target, e.g. "Rust"
     var target: String
     var enabled: Bool
 }
 
+struct HotwordContextSnapshot: Equatable {
+    let prompt: String
+    let terms: [String]
+}
+
 final class DictionaryStore {
     static let shared = DictionaryStore()
 
-    private let fileURL: URL
+    private let fileURL: URL?
+    private let userDefaults: UserDefaults?
     private(set) var rules: [DictionaryRule] = []
     var onChange: (() -> Void)?
 
     private static let seedVersionKey = "dictionarySeedVersion"
-    private static let currentSeedVersion = 2
+    private static let currentSeedVersion = 3
 
+    /// Short pure-ASCII targets (length == 4) explicitly allowed in phonetic fuzzy matching.
+    static let shortPhoneticWhitelist: Set<String> = ["orca", "neon", "opus"]
+
+    /// Active workspace/project terms prioritized when the user is speaking in dev/agent apps.
+    static let devWorkspacePriorityTerms: [String] = [
+        "Orca", "Readest", "Verso", "VoxtypeMac", "Kindle",
+        "button-mapper", "Dropbear", "LED", "DeepSeek", "Codex",
+        "KOReader", "Gemini Neon", "Linear", "Ollama", "Rufus"
+    ]
+
+    static let devAppKeywords: [String] = [
+        "orca", "antigravity", "terminal", "iterm", "cursor",
+        "xcode", "ghostty", "warp", "visual studio code", "code", "zed"
+    ]
+
+    /// Starter rules ordered so more specific compounds (e.g. VoxtypeMac) precede shorter names (Voxtype).
     static let defaultStarterRules: [(aliases: String, target: String)] = [
+        // Owner high-frequency project & domain terms (479-entry audit)
+        ("奥瑞卡,奥瑞克,奥瑞,奥卡,orec,alrica,auric,O R C A", "Orca"),
+        ("瑞迪斯特,瑞斯特", "Readest"),
+        ("Vox Type Mac,Voxtype Mac,沃克斯泰普Mac", "VoxtypeMac"),
+        ("欧拉玛", "Ollama"),
+        ("R U F U S,R U F U O S", "Rufus"),
+        ("drop bear", "Dropbear"),
+        ("button mapper", "button-mapper"),
+        ("gemini neon", "Gemini Neon"),
+        ("", "Linear"),
+        ("", "DeepSeek"),
+        ("", "Verso"),
+        ("", "Kindle"),
+        ("", "Codex"),
+        ("", "KOReader"),
+        ("", "Redis"),
+        // Core AI & dev terms
         ("克劳德,claud,clawed", "Claude"),
-        ("安斯罗皮克,asropic,ansropic,anthro pic", "Anthropic"),
+        ("安斯罗皮克,asropic,asuropic,ansropic,anthro pic", "Anthropic"),
         ("索内特,sonet", "Sonnet"),
         ("奥普斯", "Opus"),
         ("恰特GPT,chat gpt", "ChatGPT"),
-        ("open ai,奥本AI", "OpenAI"),
+        ("open AI,奥本AI", "OpenAI"),
         ("杰米尼,jemini", "Gemini"),
         ("科瑟,curser", "Cursor"),
-        ("安提格拉维蒂,反重力", "Antigravity"),
+        ("安提格拉维蒂,反重力,anti gravity", "Antigravity"),
         ("沃克斯泰普,沃克泰普", "Voxtype"),
         ("太空马斯克,思贝斯马克斯", "Spacemux"),
         ("吉特哈布,给特哈布", "GitHub"),
         ("速派贝斯,supa base", "Supabase"),
         ("沃赛尔,vercell", "Vercel"),
-        ("拉斯特,拉斯的,ru,ra", "Rust"),
+        ("拉斯特,拉斯的", "Rust"),
         ("swift ui", "SwiftUI"),
         ("x code", "Xcode"),
         ("type script", "TypeScript"),
@@ -48,13 +87,21 @@ final class DictionaryStore {
         let dir = appSupport.appendingPathComponent("Voxtype", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("dictionary.json")
+        userDefaults = .standard
         load()
+    }
+
+    /// Isolated in-memory initializer for unit testing without touching user data on disk.
+    init(inMemoryRules: [DictionaryRule]) {
+        self.fileURL = nil
+        self.userDefaults = nil
+        self.rules = inMemoryRules
     }
 
     func add(aliases: String, target: String) {
         let a = aliases.trimmingCharacters(in: .whitespacesAndNewlines)
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !a.isEmpty, !t.isEmpty else { return }
+        guard !t.isEmpty else { return }
         let rule = DictionaryRule(id: UUID(), aliases: a, target: t, enabled: true)
         rules.insert(rule, at: 0)
         save()
@@ -75,37 +122,128 @@ final class DictionaryStore {
     }
 
     /// Builds a structured Qwen3-ASR context prompt (never a bare CSV list, to avoid prompt leaks).
-    func buildHotwordContext() -> String? {
+    /// When `frontmostApp` or `windowTitle` are supplied, matching workspace terms are placed first
+    /// inside the 500-character budget.
+    func buildHotwordContext(frontmostApp: String? = nil, windowTitle: String? = nil) -> String? {
+        buildHotwordSnapshot(frontmostApp: frontmostApp, windowTitle: windowTitle)?.prompt
+    }
+
+    func buildHotwordSnapshot(frontmostApp: String? = nil, windowTitle: String? = nil) -> HotwordContextSnapshot? {
         var seen = Set<String>()
         var terms: [String] = []
         var totalChars = 0
 
-        for rule in rules where rule.enabled {
-            let trimmed = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+        func tryAppend(_ rawTerm: String) {
+            let trimmed = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 40 else { return }
             let key = trimmed.lowercased()
-            guard !seen.contains(key) else { continue }
+            guard !seen.contains(key) else { return }
 
             let addedChars = terms.isEmpty ? trimmed.count : (2 + trimmed.count)
-            if terms.count >= 60 || totalChars + addedChars > 500 {
-                break
-            }
+            guard terms.count < 60 && totalChars + addedChars <= 500 else { return }
             seen.insert(key)
             terms.append(trimmed)
             totalChars += addedChars
         }
 
+        let enabledTargets = rules
+            .filter { $0.enabled }
+            .map { $0.target.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let appClean = frontmostApp?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let appLower = appClean.lowercased()
+        let titleClean = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let titleLower = titleClean.lowercased()
+
+        // 1. Always place the active frontmost app name first when it is a concise, meaningful name
+        if !appClean.isEmpty && appClean.count <= 32 {
+            let genericApps = Set(["finder", "访达", "loginwindow", "dock", "system settings", "系统设置"])
+            if !genericApps.contains(appLower) {
+                tryAppend(appClean)
+            }
+        }
+
+        // 2. Prioritize enabled dictionary targets explicitly referenced in the active window title
+        if !titleLower.isEmpty {
+            for target in enabledTargets where titleLower.contains(target.lowercased()) {
+                tryAppend(target)
+            }
+        }
+
+        // 3. When working inside dev/agent apps, pin active project terms within budget
+        let isDevApp = !appLower.isEmpty && Self.devAppKeywords.contains(where: { appLower.contains($0) })
+        if isDevApp {
+            let enabledLookup = Set(enabledTargets.map { $0.lowercased() })
+            for term in Self.devWorkspacePriorityTerms {
+                if enabledLookup.contains(term.lowercased()) || term == "LED" {
+                    tryAppend(term)
+                }
+            }
+        }
+
+        // 4. Fill remaining budget with enabled dictionary targets in rule order
+        for target in enabledTargets {
+            tryAppend(target)
+        }
+
         guard !terms.isEmpty else { return nil }
-        return "Technical terms: " + terms.joined(separator: ", ")
+        return HotwordContextSnapshot(
+            prompt: "Technical terms: " + terms.joined(separator: ", "),
+            terms: terms
+        )
+    }
+
+    /// Reads the current frontmost app name and (only if Accessibility is already granted)
+    /// a lightweight window title with a strict 50ms AX IPC timeout so it never stalls or prompts.
+    static func captureFrontmostContext() -> (appName: String?, windowTitle: String?) {
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            return (nil, nil)
+        }
+        let appName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var title: String? = nil
+
+        if AXIsProcessTrusted() {
+            let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, 0.05)
+            var focusedValue: CFTypeRef?
+            let err = AXUIElementCopyAttributeValue(
+                appElement,
+                kAXFocusedWindowAttribute as CFString,
+                &focusedValue
+            )
+            if err == .success, let windowElement = focusedValue, CFGetTypeID(windowElement) == AXUIElementGetTypeID() {
+                let winEl = unsafeBitCast(windowElement, to: AXUIElement.self)
+                AXUIElementSetMessagingTimeout(winEl, 0.05)
+                var titleValue: CFTypeRef?
+                let titleErr = AXUIElementCopyAttributeValue(
+                    winEl,
+                    kAXTitleAttribute as CFString,
+                    &titleValue
+                )
+                if titleErr == .success, let str = titleValue as? String {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        title = String(trimmed.prefix(120))
+                    }
+                }
+            }
+        }
+
+        return (appName?.isEmpty == true ? nil : appName, title)
     }
 
     /// Applies enabled dictionary rules, phonetic fuzzy matching for non-dictionary misspellings,
-    /// and lightweight contextual disambiguation (e.g. "cloud" -> "Claude").
+    /// and lightweight contextual disambiguation ("cloud"->"Claude", "Oracle"->"Orca", "Redis"->"Readest", "拉玛"->"Ollama").
     func apply(to input: String) -> String {
         var text = input
 
-        // 1. Exact/regex dictionary alias replacements
-        for rule in rules where rule.enabled {
+        // 1. Exact/regex dictionary alias replacements (longer targets first so e.g. VoxtypeMac wins over Voxtype)
+        let orderedRules = rules
+            .filter { $0.enabled }
+            .sorted { $0.target.count > $1.target.count }
+
+        for rule in orderedRules {
             let parts = rule.aliases
                 .replacingOccurrences(of: "，", with: ",")
                 .split(separator: ",")
@@ -127,11 +265,14 @@ final class DictionaryStore {
             }
         }
 
-        // 2. Phonetic fuzzy snap for non-dictionary English typos (e.g. "asropic" -> "Anthropic")
+        // 2. Phonetic fuzzy snap for non-dictionary English typos (e.g. "asuropic" -> "Anthropic", "orka" -> "Orca")
         text = applyPhoneticFuzzyMatch(to: text)
 
-        // 3. Contextual "cloud" -> "Claude" correction when Claude rule is enabled
+        // 3. Lightweight contextual disambiguation rules
         text = applyClaudeContextFix(to: text)
+        text = applyOrcaContextFix(to: text)
+        text = applyReadestContextFix(to: text)
+        text = applyOllamaContextFix(to: text)
 
         return text
     }
@@ -141,13 +282,15 @@ final class DictionaryStore {
             .filter { $0.enabled }
             .compactMap { rule in
                 let t = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard t.count >= 5, Self.isPureASCIIAlpha(t) else { return nil }
-                return (t, t.lowercased(), Self.phoneticKey(t))
+                let lower = t.lowercased()
+                let allowedLength = t.count >= 5 || (t.count >= 4 && Self.shortPhoneticWhitelist.contains(lower))
+                guard allowedLength, Self.isPureASCIIAlpha(t) else { return nil }
+                return (t, lower, Self.phoneticKey(t))
             }
         guard !targets.isEmpty else { return input }
 
         let targetLowerSet = Set(targets.map(\.lower))
-        guard let regex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])[A-Za-z]{5,}(?![A-Za-z0-9_])"#) else {
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])[A-Za-z]{4,}(?![A-Za-z0-9_])"#) else {
             return input
         }
 
@@ -179,12 +322,13 @@ final class DictionaryStore {
             var bestScore: Double = 0
 
             for cand in targets {
+                // For 4-letter words, only snap against whitelisted 4-letter targets or very close 5-letter targets
                 let pDist = Self.levenshtein(wordKey, cand.key)
                 guard pDist <= 1 else { continue }
                 let rawDist = Self.levenshtein(lower, cand.lower)
                 let maxLen = max(lower.count, cand.lower.count)
                 let sim = 1.0 - (Double(rawDist) / Double(max(1, maxLen)))
-                if sim >= 0.68 && sim > bestScore {
+                if sim >= 0.64 && sim > bestScore {
                     bestScore = sim
                     bestTarget = cand.target
                 }
@@ -198,9 +342,12 @@ final class DictionaryStore {
         return mutable as String
     }
 
+    private func isTargetEnabled(_ targetName: String) -> Bool {
+        rules.contains { $0.enabled && $0.target.caseInsensitiveCompare(targetName) == .orderedSame }
+    }
+
     private func applyClaudeContextFix(to input: String) -> String {
-        let claudeEnabled = rules.contains { $0.enabled && $0.target.caseInsensitiveCompare("Claude") == .orderedSame }
-        guard claudeEnabled else { return input }
+        guard isTargetEnabled("Claude") else { return input }
         guard let cloudRegex = try? NSRegularExpression(
             pattern: #"(?<![A-Za-z0-9_])cloud(?![A-Za-z0-9_])"#,
             options: [.caseInsensitive]
@@ -244,6 +391,85 @@ final class DictionaryStore {
             }
         }
         return mutable as String
+    }
+
+    private func applyOrcaContextFix(to input: String) -> String {
+        guard isTargetEnabled("Orca") else { return input }
+        let lowerText = input.lowercased()
+        guard lowerText.contains("oracle") else { return input }
+
+        let dbExclusions = ["数据库", "database", "甲骨文", "pl/sql", "sql", "jdk", "jvm", "java"]
+        if dbExclusions.contains(where: { lowerText.contains($0) }) {
+            return input
+        }
+
+        let orcaContext = [
+            "项目", "agent", "会话", "session", "worktree", "终端", "terminal",
+            "bot", "对话", "任务", "分支", "worker", "子代理", "dispatch",
+            "派发", "swarm", "voxtype", "readest", "claude", "codex", "gemini"
+        ]
+        guard orcaContext.contains(where: { lowerText.contains($0) }) else {
+            return input
+        }
+
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9_])oracle(?![A-Za-z0-9_])"#,
+            options: [.caseInsensitive]
+        ) else {
+            return input
+        }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: "Orca")
+    }
+
+    private func applyReadestContextFix(to input: String) -> String {
+        guard isTargetEnabled("Readest") else { return input }
+        let lowerText = input.lowercased()
+        guard lowerText.contains("redis") else { return input }
+
+        let cacheExclusions = ["缓存", "cache", "数据库", "cluster", "sentinel", "pubsub", "ttl", "memcache"]
+        if cacheExclusions.contains(where: { lowerText.contains($0) }) {
+            return input
+        }
+
+        let readestContext = [
+            "kindle", "阅读", "电子书", "epub", "koreader", "verso", "同步",
+            "书架", "书籍", "读书", "阅读器", "mobi", "azw3", "章节", "翻页", "批注"
+        ]
+        guard readestContext.contains(where: { lowerText.contains($0) }) else {
+            return input
+        }
+
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9_])redis(?![A-Za-z0-9_])"#,
+            options: [.caseInsensitive]
+        ) else {
+            return input
+        }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: "Readest")
+    }
+
+    private func applyOllamaContextFix(to input: String) -> String {
+        guard isTargetEnabled("Ollama") else { return input }
+        guard input.contains("拉玛") else { return input }
+
+        let trimmed = input.trimmingCharacters(in: CharacterSet(charactersIn: " 。！？,.!?"))
+        let isStandalone = (trimmed == "拉玛")
+        let lowerText = input.lowercased()
+        let ollamaContext = [
+            "模型", "本地", "量化", "部署", "推理", "llm", "qwen", "deepseek",
+            "llama", "ollama", "gguf", "mlx", "跑", "启动", "服务", "接口"
+        ]
+        guard isStandalone || ollamaContext.contains(where: { lowerText.contains($0) }) else {
+            return input
+        }
+
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![达喇巴塔])拉玛"#, options: []) else {
+            return input
+        }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: "Ollama")
     }
 
     static func phoneticKey(_ word: String) -> String {
@@ -312,13 +538,14 @@ final class DictionaryStore {
     }
 
     private func load() {
-        let defaults = UserDefaults.standard
+        guard let fileURL, let userDefaults else { return }
         if let data = try? Data(contentsOf: fileURL),
            let decoded = try? JSONDecoder().decode([DictionaryRule].self, from: data) {
             rules = decoded
-            if defaults.integer(forKey: Self.seedVersionKey) < Self.currentSeedVersion {
-                mergeMissingStarterRules()
-                defaults.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
+            let version = userDefaults.integer(forKey: Self.seedVersionKey)
+            if version < Self.currentSeedVersion {
+                migrateToV3(fromVersion: version)
+                userDefaults.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
                 save()
             }
             return
@@ -327,11 +554,31 @@ final class DictionaryStore {
         rules = Self.defaultStarterRules.map {
             DictionaryRule(id: UUID(), aliases: $0.aliases, target: $0.target, enabled: true)
         }
-        defaults.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
+        userDefaults.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
         save()
     }
 
-    private func mergeMissingStarterRules() {
+    private func migrateToV3(fromVersion: Int) {
+        // 1. Safely merge alias refinements on existing starter targets without deleting user customizations
+        for idx in rules.indices {
+            let targetLower = rules[idx].target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if fromVersion < 3 {
+                switch targetLower {
+                case "anthropic":
+                    rules[idx].aliases = Self.ensureAliases(rules[idx].aliases, include: ["asuropic"])
+                case "antigravity":
+                    rules[idx].aliases = Self.ensureAliases(rules[idx].aliases, include: ["anti gravity"])
+                case "openai":
+                    rules[idx].aliases = Self.ensureAliases(rules[idx].aliases, include: ["open AI"])
+                case "rust":
+                    rules[idx].aliases = Self.removeAliases(rules[idx].aliases, remove: ["ru", "ra"])
+                default:
+                    break
+                }
+            }
+        }
+
+        // 2. Insert missing starter rules preserving their priority order
         let existingTargets = Set(rules.map { $0.target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         for starter in Self.defaultStarterRules.reversed() {
             if !existingTargets.contains(starter.target.lowercased()) {
@@ -343,7 +590,32 @@ final class DictionaryStore {
         }
     }
 
+    private static func ensureAliases(_ raw: String, include: [String]) -> String {
+        var list = raw
+            .replacingOccurrences(of: "，", with: ",")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var lowerSet = Set(list.map { $0.lowercased() })
+        for alias in include where !lowerSet.contains(alias.lowercased()) {
+            list.append(alias)
+            lowerSet.insert(alias.lowercased())
+        }
+        return list.joined(separator: ",")
+    }
+
+    private static func removeAliases(_ raw: String, remove: Set<String>) -> String {
+        let removeLower = Set(remove.map { $0.lowercased() })
+        return raw
+            .replacingOccurrences(of: "，", with: ",")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !removeLower.contains($0.lowercased()) }
+            .joined(separator: ",")
+    }
+
     private func save() {
+        guard let fileURL else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
         if let data = try? encoder.encode(rules) {

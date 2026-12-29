@@ -16,6 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var isTranscribing = false
     private var currentTriggerModeLabel = "push_to_talk"
+    private var currentFrontmostApp: String?
+    private var currentHotwordSnapshot: HotwordContextSnapshot?
     private var idleUnloadTimer: Timer?
     private var pendingStopWorkItem: DispatchWorkItem?
 
@@ -23,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.setActivationPolicy(.accessory)
         VoxtypeLogger.shared.installCrashHandlers()
         VoxtypeLogger.shared.log("Voxtype launched")
+        _ = AudioCacheStore.shared
 
         HistoryStore.shared.onChange = { [weak self] in
             DispatchQueue.main.async {
@@ -429,6 +432,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         idleUnloadTimer?.invalidate()
         engine.ensureLoadedInBackground()
 
+        // Capture lightweight frontmost app / window context before recording starts
+        let ctx = DictionaryStore.captureFrontmostContext()
+        currentFrontmostApp = ctx.appName
+        currentHotwordSnapshot = DictionaryStore.shared.buildHotwordSnapshot(
+            frontmostApp: ctx.appName,
+            windowTitle: ctx.windowTitle
+        )
+        AudioCacheStore.shared.handleRecordingStarted()
+
         do {
             try recorder.start(preferredDeviceUID: state.selectedMicUID)
             let isLocked = (kind == .toggle)
@@ -458,24 +470,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingStopWorkItem?.cancel()
         pendingStopWorkItem = nil
 
-        if currentTriggerModeLabel == "push_to_talk" {
-            // Delay stop by 110ms so trailing English consonants still in the audio buffer are captured
-            let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.pendingStopWorkItem = nil
-                self.stopRecordingAndTranscribe()
-            }
-            pendingStopWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: item)
-        } else {
-            stopRecordingAndTranscribe()
+        // Give both Push-to-Talk (110ms) and Toggle (100ms) a trailing buffer
+        // so quiet trailing syllables and consonants in the audio buffer aren't clipped.
+        let tailDelay: TimeInterval = (currentTriggerModeLabel == "push_to_talk") ? 0.11 : 0.10
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingStopWorkItem = nil
+            self.stopRecordingAndTranscribe()
         }
+        pendingStopWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + tailDelay, execute: item)
     }
 
     private func stopRecordingAndTranscribe() {
         let (samples, duration) = recorder.stop()
+        let appNameUsed = currentFrontmostApp
+        let hotwordSnap = currentHotwordSnapshot
 
         if duration < 0.22 || samples.count < 3000 {
+            let shortMetrics = AudioProcessor.analyze(samples, sampleRate: 16000)
+            VoxtypeLogger.shared.log(String(
+                format: "Speech gate drop: durationSec=%.2f peakDb=%.1f rmsDb=%.1f noiseFloorDb=%.1f dropReason=too_short samples=%d",
+                duration, shortMetrics.peakDb, shortMetrics.rmsDb, shortMetrics.noiseFloorDb, samples.count
+            ))
             state.engineStatus = engine.isLoaded ? .ready : .standby
             updateStatusBarIcon(state: state.engineStatus)
             hud.show(.hidden)
@@ -483,10 +500,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        guard Qwen3ASREngine.hasLikelySpeech(samples, sampleRate: 16000) else {
+        let gate = AudioProcessor.evaluateSpeechGate(samples, sampleRate: 16000)
+        guard gate.passed else {
+            let m = gate.metrics
+            let reason = gate.dropReason ?? "unknown"
+            VoxtypeLogger.shared.log(String(
+                format: "Speech gate drop: durationSec=%.2f peakDb=%.1f rmsDb=%.1f noiseFloorDb=%.1f dropReason=%@",
+                duration, m.peakDb, m.rmsDb, m.noiseFloorDb, reason
+            ))
+            AudioCacheStore.shared.recordDroppedClip(
+                samples: samples,
+                sampleRate: 16000,
+                metrics: m,
+                dropReason: reason,
+                frontmostApp: appNameUsed,
+                modelVariant: Qwen3ASREngine.modelVariant
+            )
             state.engineStatus = engine.isLoaded ? .ready : .standby
             updateStatusBarIcon(state: state.engineStatus)
-            hud.show(.hidden)
+            hud.show(.notice("未检测到语音"), noticeDuration: 0.9)
             scheduleIdleUnload()
             return
         }
@@ -499,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let modeUsed = currentTriggerModeLabel
         let langUsed = state.language
 
-        engine.transcribe(samples: samples, sampleRate: 16000) { [weak self] rawText, elapsed in
+        engine.transcribe(samples: samples, sampleRate: 16000, hotwordSnapshot: hotwordSnap) { [weak self] rawText, elapsed, metrics in
             guard let self = self else { return }
             self.isTranscribing = false
             self.state.engineStatus = .ready
@@ -507,25 +539,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.scheduleIdleUnload()
 
             guard let raw = rawText, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                VoxtypeLogger.shared.log(String(
+                    format: "Transcribe returned empty: durationSec=%.2f peakDb=%.1f rmsDb=%.1f noiseFloorDb=%.1f agcGainDb=%.1f",
+                    duration, metrics.peakDb, metrics.rmsDb, metrics.noiseFloorDb, metrics.agcGainDb
+                ))
                 self.hud.show(.hidden)
                 return
             }
 
-            let cleaned = TextCleaner.clean(raw, removeFillers: self.state.removeFillers)
+            let cleaned = TextCleaner.clean(
+                raw,
+                removeFillers: self.state.removeFillers,
+                hotwordContext: hotwordSnap?.prompt,
+                dictionaryTargets: hotwordSnap?.terms
+            )
             if cleaned.isEmpty {
                 self.hud.show(.hidden)
                 return
             }
 
             let inferMs = Int(elapsed * 1000)
+            let entryId = UUID()
             HistoryStore.shared.add(
+                id: entryId,
                 text: cleaned,
                 rawText: raw,
                 durationSec: duration,
                 inferMs: inferMs,
                 language: langUsed,
-                mode: modeUsed
+                mode: modeUsed,
+                peakDb: metrics.peakDb,
+                rmsDb: metrics.rmsDb,
+                noiseFloorDb: metrics.noiseFloorDb,
+                agcGainDb: metrics.agcGainDb,
+                frontmostApp: appNameUsed,
+                hotwordSnapshot: hotwordSnap?.terms,
+                modelVariant: Qwen3ASREngine.modelVariant
             )
+            AudioCacheStore.shared.store(id: entryId, samples: samples, sampleRate: 16000)
 
             let outcome = PasteInjector.injectText(cleaned, keepInClipboard: self.state.keepInClipboard)
 

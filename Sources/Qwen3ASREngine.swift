@@ -12,6 +12,7 @@ final class Qwen3ASREngine {
     private(set) var isConfigured: Bool = false
 
     private static let modelFolderName = "Qwen3-ASR-1.7B-4bit"
+    static let modelVariant = "qwen3-1.7b-4bit"
     private static let requiredFiles = [
         "config.json",
         "model.safetensors",
@@ -115,9 +116,11 @@ final class Qwen3ASREngine {
 
     func transcribe(samples: [Float],
                     sampleRate: Int = 16000,
-                    completion: @escaping (String?, TimeInterval) -> Void) {
+                    hotwordSnapshot: HotwordContextSnapshot? = nil,
+                    completion: @escaping (String?, TimeInterval, AudioMetrics) -> Void) {
+        let emptyMetrics = AudioProcessor.analyze([], sampleRate: sampleRate)
         guard !samples.isEmpty else {
-            DispatchQueue.main.async { completion(nil, 0) }
+            DispatchQueue.main.async { completion(nil, 0, emptyMetrics) }
             return
         }
 
@@ -140,16 +143,18 @@ final class Qwen3ASREngine {
         lock.unlock()
 
         guard currentSTT != nil || taskToAwait != nil else {
-            DispatchQueue.main.async { completion(nil, 0) }
+            DispatchQueue.main.async { completion(nil, 0, emptyMetrics) }
             return
         }
 
         let mappedLang = Self.mapQwenLanguage(langCode)
-        let hotwordContext = DictionaryStore.shared.buildHotwordContext()
+        let resolvedSnapshot = hotwordSnapshot ?? DictionaryStore.shared.buildHotwordSnapshot()
+        let hotwordContext = resolvedSnapshot?.prompt
+        let hotwordTargets = resolvedSnapshot?.terms
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else {
-                DispatchQueue.main.async { completion(nil, 0) }
+                DispatchQueue.main.async { completion(nil, 0, emptyMetrics) }
                 return
             }
 
@@ -161,23 +166,27 @@ final class Qwen3ASREngine {
                     activeSTT = try await task.value
                 } catch {
                     VoxtypeLogger.shared.log("Qwen3-ASR reload failed before transcribe: \(error.localizedDescription)")
-                    DispatchQueue.main.async { completion(nil, 0) }
+                    DispatchQueue.main.async { completion(nil, 0, emptyMetrics) }
                     return
                 }
             } else {
-                DispatchQueue.main.async { completion(nil, 0) }
+                DispatchQueue.main.async { completion(nil, 0, emptyMetrics) }
                 return
             }
 
             let start = Date()
-            let normalized = Self.applyLightweightAGC(samples)
+            let (normalized, metrics) = AudioProcessor.preprocessForASR(samples, sampleRate: sampleRate)
             let chunks = Self.splitOnSilence(normalized, sampleRate: sampleRate)
             let padCount = Int(Double(sampleRate) * 0.2) // 200ms leading & trailing silence padding
             let silencePad = [Float](repeating: 0.0, count: padCount)
 
             var segments: [String] = []
-            for chunk in chunks {
-                guard Self.hasLikelySpeech(chunk, sampleRate: sampleRate) else { continue }
+            for (chunkIndex, chunk) in chunks.enumerated() {
+                // Only skip virtually dead/empty chunks after splitOnSilence so soft trailing sentences are preserved.
+                guard chunk.count >= 400, Self.chunkPeak(chunk) >= 0.0005 else {
+                    VoxtypeLogger.shared.log("Skipped empty split chunk #\(chunkIndex) (samples=\(chunk.count))")
+                    continue
+                }
                 var padded: [Float] = []
                 padded.reserveCapacity(chunk.count + padCount * 2)
                 padded.append(contentsOf: silencePad)
@@ -190,9 +199,17 @@ final class Qwen3ASREngine {
                         language: mappedLang,
                         context: hotwordContext
                     )
-                    let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty {
-                        segments.append(text)
+                    let rawChunk = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let sanitized = TextCleaner.sanitizeChunk(
+                        rawChunk,
+                        hotwordContext: hotwordContext,
+                        dictionaryTargets: hotwordTargets
+                    )
+                    if rawChunk != sanitized {
+                        VoxtypeLogger.shared.log("Chunk #\(chunkIndex) hotword leak filtered (len \(rawChunk.count) -> \(sanitized.count))")
+                    }
+                    if !sanitized.isEmpty {
+                        segments.append(sanitized)
                     }
                 } catch {
                     VoxtypeLogger.shared.log("Qwen3-ASR transcribe error: \(error.localizedDescription)")
@@ -204,7 +221,7 @@ final class Qwen3ASREngine {
             _ = self
 
             DispatchQueue.main.async {
-                completion(combined.isEmpty ? nil : combined, elapsed)
+                completion(combined.isEmpty ? nil : combined, elapsed, metrics)
             }
         }
     }
@@ -263,62 +280,18 @@ final class Qwen3ASREngine {
         }
     }
 
-    /// Checks whether audio likely contains human speech rather than silence, hiss, or a single tap/click.
+    /// Checks whether audio likely contains human speech using the 80 Hz HPF + relaxed noise-floor-aware gate.
     static func hasLikelySpeech(_ samples: [Float], sampleRate: Int = 16000) -> Bool {
-        guard samples.count >= 1600 else { return false }
-
-        var peak: Float = 0
-        var totalSumSq: Double = 0
-        let frameSize = max(1, sampleRate / 20) // 50ms frame
-        var activeFrames = 0
-        var idx = 0
-
-        while idx < samples.count {
-            let end = min(samples.count, idx + frameSize)
-            var frameSumSq: Double = 0
-            for i in idx..<end {
-                let s = samples[i]
-                let a = abs(s)
-                if a > peak { peak = a }
-                let d = Double(s)
-                frameSumSq += d * d
-            }
-            totalSumSq += frameSumSq
-            let frameRMS = sqrt(frameSumSq / Double(end - idx))
-            if frameRMS >= 0.008 {
-                activeFrames += 1
-            }
-            idx = end
-        }
-
-        let overallRMS = sqrt(totalSumSq / Double(samples.count))
-        guard peak >= 0.015 else { return false }
-        return overallRMS >= 0.003 || activeFrames >= 2
+        AudioProcessor.evaluateSpeechGate(samples, sampleRate: sampleRate).passed
     }
 
-    /// Boosts quiet recordings so soft English unvoiced consonants (/θ/, /s/, /k/, /t/) remain clear.
-    private static func applyLightweightAGC(_ samples: [Float]) -> [Float] {
-        guard !samples.isEmpty else { return samples }
+    private static func chunkPeak(_ samples: [Float]) -> Float {
         var peak: Float = 0
-        var sumSq: Double = 0
         for s in samples {
             let a = abs(s)
             if a > peak { peak = a }
-            let d = Double(s)
-            sumSq += d * d
         }
-        let rms = sqrt(sumSq / Double(samples.count))
-        // Never amplify pure background hiss / silence
-        guard peak >= 0.015 && peak < 0.28 && rms >= 0.003 else {
-            return samples
-        }
-        let gain = min(Float(6.0), Float(0.42) / peak)
-        var out = [Float](repeating: 0, count: samples.count)
-        for i in 0..<samples.count {
-            let v = samples[i] * gain
-            out[i] = max(-0.98, min(0.98, v))
-        }
-        return out
+        return peak
     }
 
     /// Splits audio longer than 25s at the lowest-RMS 100ms window between 18s and 25s
