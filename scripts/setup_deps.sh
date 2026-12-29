@@ -1,9 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODEL_REPO="mlx-community/Qwen3-ASR-1.7B-4bit"
-MODEL_DIR="$HOME/Library/Application Support/Voxtype/Models/Qwen3-ASR-1.7B-4bit"
-MIN_SAFETENSORS_BYTES=1500000000
+VARIANT="${MODEL_VARIANT:-8bit}"
+case "$VARIANT" in
+  8bit|qwen3-1.7b-8bit)
+    MODEL_REPO="mlx-community/Qwen3-ASR-1.7B-8bit"
+    MODEL_DIR="$HOME/Library/Application Support/Voxtype/Models/Qwen3-ASR-1.7B-8bit"
+    MIN_SAFETENSORS_BYTES=2400000000
+    ;;
+  4bit|qwen3-1.7b-4bit)
+    MODEL_REPO="mlx-community/Qwen3-ASR-1.7B-4bit"
+    MODEL_DIR="$HOME/Library/Application Support/Voxtype/Models/Qwen3-ASR-1.7B-4bit"
+    MIN_SAFETENSORS_BYTES=1500000000
+    ;;
+  *)
+    echo "❌ 不支持的 MODEL_VARIANT: $VARIANT（可选: 8bit | 4bit）" >&2
+    exit 1
+    ;;
+esac
 
 FILES=(
   "config.json"
@@ -16,13 +30,17 @@ FILES=(
   "model.safetensors"
 )
 
+OPTIONAL_FILES=(
+  "model.safetensors.index.json"
+)
+
 mkdir -p "$MODEL_DIR"
 
 PRIMARY_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 FALLBACK_ENDPOINT="https://hf-mirror.com"
 
 ENDPOINT="$PRIMARY_ENDPOINT"
-echo "=== 1. Checking endpoint: $ENDPOINT ==="
+echo "=== 1. Checking endpoint: $ENDPOINT ($MODEL_REPO) ==="
 if ! curl -fsSL --connect-timeout 10 --max-time 15 "$ENDPOINT/$MODEL_REPO/raw/main/config.json" >/dev/null 2>&1; then
   if [[ "$ENDPOINT" != "$FALLBACK_ENDPOINT" ]]; then
     echo "⚠️  无法连接 $ENDPOINT，自动切换镜像: $FALLBACK_ENDPOINT"
@@ -59,6 +77,14 @@ for file in "${FILES[@]}"; do
       echo "❌ 下载失败: $file" >&2
       exit 1
     fi
+  fi
+done
+
+for file in "${OPTIONAL_FILES[@]}"; do
+  dest="$MODEL_DIR/$file"
+  url="$ENDPOINT/$MODEL_REPO/resolve/main/$file"
+  if [[ ! -s "$dest" ]]; then
+    curl -fsSL --connect-timeout 10 --max-time 30 "$url" -o "$dest" 2>/dev/null || true
   fi
 done
 

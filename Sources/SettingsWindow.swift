@@ -176,6 +176,27 @@ struct SettingsWindowView: View {
                             .labelsHidden()
                             .frame(width: 220)
                         }
+
+                        Divider().opacity(0.5)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("ASR 量化模型")
+                                    .font(.system(size: 12.5))
+                                Text("8-bit 缺失时自动回退 4-bit")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Picker("", selection: $state.preferredModelVariant) {
+                                ForEach(ASRModelVariant.allCases, id: \.self) { variant in
+                                    Text(variant.shortLabel).tag(variant)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 150)
+                        }
                     }
                 }
 
@@ -226,6 +247,36 @@ struct SettingsWindowView: View {
                         }
                         .toggleStyle(.switch)
                         .controlSize(.small)
+
+                        Divider().opacity(0.5)
+
+                        Toggle(isOn: $state.llmCorrectionEnabled) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("DeepSeek LLM 轻纠错（云端纯文本）")
+                                    .font(.system(size: 12.5))
+                                Text("自动跳过密码框与敏感 App；读取 ~/.config/voxtype/secrets.json，1.5s 超时自动回退")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        if state.llmCorrectionEnabled {
+                            HStack {
+                                Text("DeepSeek 模型")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Picker("", selection: $state.llmModel) {
+                                    Text("deepseek-flash (推荐)").tag("deepseek-flash")
+                                    Text("deepseek-chat").tag("deepseek-chat")
+                                    Text("deepseek-v4-pro").tag("deepseek-v4-pro")
+                                }
+                                .labelsHidden()
+                                .frame(width: 185)
+                            }
+                        }
                     }
                 }
 

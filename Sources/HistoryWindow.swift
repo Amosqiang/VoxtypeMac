@@ -128,6 +128,16 @@ struct HistoryWindowView: View {
                         .monospacedDigit()
                 }
 
+                if entry.postCorrected == true && entry.llmText != nil {
+                    Text("AI纠错")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.blue)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.10))
+                        .clipShape(Capsule())
+                }
+
                 if entry.correctedText != nil {
                     Text("已标记")
                         .font(.system(size: 10, weight: .medium))

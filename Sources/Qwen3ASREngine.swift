@@ -1,6 +1,32 @@
 import Foundation
 import MLXASR
 
+enum ASRModelVariant: String, CaseIterable {
+    case qwen3_8bit = "qwen3-1.7b-8bit"
+    case qwen3_4bit = "qwen3-1.7b-4bit"
+
+    var folderName: String {
+        switch self {
+        case .qwen3_8bit: return "Qwen3-ASR-1.7B-8bit"
+        case .qwen3_4bit: return "Qwen3-ASR-1.7B-4bit"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .qwen3_8bit: return "8-bit (推荐 · 更高精度)"
+        case .qwen3_4bit: return "4-bit (轻量 · 更省内存)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .qwen3_8bit: return "8-bit"
+        case .qwen3_4bit: return "4-bit"
+        }
+    }
+}
+
 final class Qwen3ASREngine {
     private let lock = NSLock()
     private var stt: Qwen3ASRSTT?
@@ -10,9 +36,16 @@ final class Qwen3ASREngine {
 
     private(set) var isLoaded: Bool = false
     private(set) var isConfigured: Bool = false
+    private(set) var activeVariant: ASRModelVariant = .qwen3_8bit
 
-    private static let modelFolderName = "Qwen3-ASR-1.7B-4bit"
-    static let modelVariant = "qwen3-1.7b-4bit"
+    /// Kept for compatibility with default callers referencing the current model variant string.
+    var activeVariantId: String {
+        lock.lock()
+        let v = activeVariant
+        lock.unlock()
+        return v.rawValue
+    }
+
     private static let requiredFiles = [
         "config.json",
         "model.safetensors",
@@ -20,27 +53,40 @@ final class Qwen3ASREngine {
         "merges.txt"
     ]
 
-    /// Locates the local Qwen3-ASR-1.7B-4bit model directory.
-    /// Prefers `~/Library/Application Support/Voxtype/Models/Qwen3-ASR-1.7B-4bit`,
-    /// falling back to `Voxtype.app/Contents/Resources/model` if bundled.
-    static func resolveModelDirectory() -> URL? {
+    static func modelsRootDirectory() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Voxtype", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+    }
+
+    static func isValidModelDirectory(_ url: URL) -> Bool {
         let fm = FileManager.default
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        let candidates: [URL?] = [
-            appSupport?
-                .appendingPathComponent("Voxtype", isDirectory: true)
-                .appendingPathComponent("Models", isDirectory: true)
-                .appendingPathComponent(modelFolderName, isDirectory: true),
-            Bundle.main.resourceURL?.appendingPathComponent("model", isDirectory: true)
+        return requiredFiles.allSatisfy { fileName in
+            fm.fileExists(atPath: url.appendingPathComponent(fileName).path)
+        }
+    }
+
+    static func availableVariants() -> [ASRModelVariant] {
+        guard let root = modelsRootDirectory() else { return [] }
+        return ASRModelVariant.allCases.filter {
+            isValidModelDirectory(root.appendingPathComponent($0.folderName, isDirectory: true))
+        }
+    }
+
+    /// Locates the preferred Qwen3-ASR MLX model directory, seamlessly falling back
+    /// to the other installed variant (e.g. `4-bit` when `8-bit` is missing) or bundled resources.
+    static func resolveModelDirectory(preferred: ASRModelVariant = .qwen3_8bit) -> (url: URL, variant: ASRModelVariant)? {
+        let root = modelsRootDirectory()
+        let fallbackVariant: ASRModelVariant = (preferred == .qwen3_8bit) ? .qwen3_4bit : .qwen3_8bit
+        let candidates: [(URL?, ASRModelVariant)] = [
+            (root?.appendingPathComponent(preferred.folderName, isDirectory: true), preferred),
+            (root?.appendingPathComponent(fallbackVariant.folderName, isDirectory: true), fallbackVariant),
+            (Bundle.main.resourceURL?.appendingPathComponent("model", isDirectory: true), fallbackVariant)
         ]
 
-        for candidate in candidates.compactMap({ $0 }) {
-            let valid = requiredFiles.allSatisfy { fileName in
-                let path = candidate.appendingPathComponent(fileName).path
-                return fm.fileExists(atPath: path)
-            }
-            if valid {
-                return candidate
+        for (candidate, variant) in candidates {
+            if let url = candidate, isValidModelDirectory(url) {
+                return (url, variant)
             }
         }
         return nil
@@ -54,20 +100,34 @@ final class Qwen3ASREngine {
     }
 
     func configureAndLoad(modelDir: URL,
+                          variant: ASRModelVariant = .qwen3_8bit,
                           language: String = "auto",
                           completion: @escaping (Result<TimeInterval, Error>) -> Void) {
         lock.lock()
+        let changedDir = (savedModelDir != modelDir)
         savedModelDir = modelDir
         savedLanguage = language
+        activeVariant = variant
         isConfigured = true
-        if let existing = stt {
+        if let existing = stt, !changedDir {
             lock.unlock()
             DispatchQueue.main.async { completion(.success(0)) }
             _ = existing
             return
         }
-        let task = getOrStartLoadTaskLocked(modelDir: modelDir)
+        let taskToCancel = changedDir ? loadTask : nil
+        if changedDir {
+            loadTask = nil
+            stt = nil
+            isLoaded = false
+        }
+        let task = getOrStartLoadTaskLocked(modelDir: modelDir, variant: variant)
         lock.unlock()
+
+        taskToCancel?.cancel()
+        if changedDir {
+            Qwen3ASRSTT.flushMemoryPool()
+        }
 
         let start = Date()
         Task.detached(priority: .userInitiated) {
@@ -89,7 +149,7 @@ final class Qwen3ASREngine {
             lock.unlock()
             return
         }
-        _ = getOrStartLoadTaskLocked(modelDir: dir)
+        _ = getOrStartLoadTaskLocked(modelDir: dir, variant: activeVariant)
         lock.unlock()
     }
 
@@ -130,13 +190,14 @@ final class Qwen3ASREngine {
         let dir = savedModelDir
         let configured = isConfigured
         let langCode = savedLanguage
+        let currentVariant = activeVariant
         let taskToAwait: Task<Qwen3ASRSTT, Error>?
         if currentSTT != nil {
             taskToAwait = nil
         } else if let existingTask {
             taskToAwait = existingTask
         } else if configured, let dir {
-            taskToAwait = getOrStartLoadTaskLocked(modelDir: dir)
+            taskToAwait = getOrStartLoadTaskLocked(modelDir: dir, variant: currentVariant)
         } else {
             taskToAwait = nil
         }
@@ -228,7 +289,7 @@ final class Qwen3ASREngine {
 
     // MARK: - Private Loading
 
-    private func getOrStartLoadTaskLocked(modelDir: URL) -> Task<Qwen3ASRSTT, Error> {
+    private func getOrStartLoadTaskLocked(modelDir: URL, variant: ASRModelVariant) -> Task<Qwen3ASRSTT, Error> {
         if let existing = loadTask {
             return existing
         }
@@ -237,10 +298,11 @@ final class Qwen3ASREngine {
             let loaded = try await Qwen3ASRSTT.loadWithWarmup(from: modelDir)
             try Task.checkCancellation()
             let elapsed = Date().timeIntervalSince(start)
-            VoxtypeLogger.shared.log("Qwen3-ASR-1.7B-4bit loaded & warmed up in \(Int(elapsed * 1000))ms")
+            VoxtypeLogger.shared.log("\(variant.folderName) loaded & warmed up in \(Int(elapsed * 1000))ms")
             if let self {
                 self.lock.lock()
                 self.stt = loaded
+                self.activeVariant = variant
                 self.isLoaded = true
                 self.loadTask = nil
                 self.lock.unlock()

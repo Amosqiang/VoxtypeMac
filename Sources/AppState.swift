@@ -90,11 +90,29 @@ final class AppState: ObservableObject {
         didSet { defaults.set(keepInClipboard, forKey: "keepInClipboard") }
     }
 
+    @Published var preferredModelVariant: ASRModelVariant {
+        didSet {
+            defaults.set(preferredModelVariant.rawValue, forKey: "preferredModelVariant")
+            if oldValue != preferredModelVariant {
+                onModelVariantChanged?(preferredModelVariant)
+            }
+        }
+    }
+
+    @Published var llmCorrectionEnabled: Bool {
+        didSet { defaults.set(llmCorrectionEnabled, forKey: "llmCorrectionEnabled") }
+    }
+
+    @Published var llmModel: String {
+        didSet { defaults.set(llmModel, forKey: "llmModel") }
+    }
+
     @Published var launchAtLogin: Bool = false
 
     var onHotkeySchemeChanged: ((HotkeyScheme) -> Void)?
     var onHudPositionChanged: ((HudPosition) -> Void)?
     var onLanguageChanged: ((String) -> Void)?
+    var onModelVariantChanged: ((ASRModelVariant) -> Void)?
     var onIdleUnloadChanged: ((Int) -> Void)?
     var onOpenHistory: (() -> Void)?
     var onRequestMicPermission: (() -> Void)?
@@ -120,6 +138,9 @@ final class AppState: ObservableObject {
         self.idleUnloadMinutes = defaults.object(forKey: "idleUnloadMinutes") == nil ? 10 : defaults.integer(forKey: "idleUnloadMinutes")
         self.removeFillers = defaults.object(forKey: "removeFillers") == nil ? true : defaults.bool(forKey: "removeFillers")
         self.keepInClipboard = defaults.object(forKey: "keepInClipboard") == nil ? true : defaults.bool(forKey: "keepInClipboard")
+        self.preferredModelVariant = ASRModelVariant(rawValue: defaults.string(forKey: "preferredModelVariant") ?? "") ?? .qwen3_8bit
+        self.llmCorrectionEnabled = defaults.object(forKey: "llmCorrectionEnabled") == nil ? true : defaults.bool(forKey: "llmCorrectionEnabled")
+        self.llmModel = defaults.string(forKey: "llmModel") ?? "deepseek-flash"
         self.entries = HistoryStore.shared.entries
         self.dictionaryRules = DictionaryStore.shared.rules
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)

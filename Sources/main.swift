@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isTranscribing = false
     private var currentTriggerModeLabel = "push_to_talk"
     private var currentFrontmostApp: String?
+    private var currentFrontmostBundleId: String?
     private var currentHotwordSnapshot: HotwordContextSnapshot?
     private var idleUnloadTimer: Timer?
     private var pendingStopWorkItem: DispatchWorkItem?
@@ -235,12 +236,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         langParent.submenu = langSub
         quickMenu.addItem(langParent)
 
+        // Model variant submenu (8-bit / 4-bit)
+        let modelParent = NSMenuItem(title: "模型精度：\(engine.activeVariant.shortLabel)", action: nil, keyEquivalent: "")
+        let modelSub = NSMenu()
+        let installed = Set(Qwen3ASREngine.availableVariants())
+        for variant in ASRModelVariant.allCases {
+            let suffix = installed.contains(variant) ? "" : " (未下载)"
+            let item = NSMenuItem(title: variant.label + suffix, action: #selector(selectModelVariant(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = variant.rawValue
+            item.state = (variant == state.preferredModelVariant) ? .on : .off
+            item.isEnabled = installed.contains(variant)
+            modelSub.addItem(item)
+        }
+        modelParent.submenu = modelSub
+        quickMenu.addItem(modelParent)
+
         quickMenu.addItem(.separator())
 
         let fillerItem = NSMenuItem(title: "过滤口语语气词", action: #selector(toggleFillers), keyEquivalent: "")
         fillerItem.target = self
         fillerItem.state = state.removeFillers ? .on : .off
         quickMenu.addItem(fillerItem)
+
+        let llmItem = NSMenuItem(title: "DeepSeek LLM 轻纠错", action: #selector(toggleLLMCorrection), keyEquivalent: "")
+        llmItem.target = self
+        llmItem.state = state.llmCorrectionEnabled ? .on : .off
+        quickMenu.addItem(llmItem)
 
         let clipItem = NSMenuItem(title: "识别后保留在剪贴板", action: #selector(toggleKeepClipboard), keyEquivalent: "")
         clipItem.target = self
@@ -341,6 +363,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.onLanguageChanged = { [weak self] lang in
             self?.engine.setLanguage(lang)
         }
+        state.onModelVariantChanged = { [weak self] _ in
+            self?.loadModel()
+        }
         state.onIdleUnloadChanged = { [weak self] _ in
             self?.scheduleIdleUnload()
         }
@@ -374,16 +399,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func loadModel() {
-        guard let modelDir = Qwen3ASREngine.resolveModelDirectory() else {
+        guard let resolved = Qwen3ASREngine.resolveModelDirectory(preferred: state.preferredModelVariant) else {
             state.engineStatus = .error("缺少模型文件")
             hud.show(.notice("请先运行 scripts/setup_deps.sh 下载模型"))
-            VoxtypeLogger.shared.log("Qwen3-ASR-1.7B-4bit model not found in Application Support or bundle")
+            VoxtypeLogger.shared.log("Qwen3-ASR model not found in Application Support or bundle")
             return
+        }
+
+        if resolved.variant != state.preferredModelVariant {
+            VoxtypeLogger.shared.log("Preferred model \(state.preferredModelVariant.rawValue) unavailable; falling back to \(resolved.variant.rawValue)")
         }
 
         state.engineStatus = .loading
         hud.show(.loading)
-        engine.configureAndLoad(modelDir: modelDir, language: state.language) { [weak self] result in
+        engine.configureAndLoad(modelDir: resolved.url, variant: resolved.variant, language: state.language) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .success:
@@ -435,6 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Capture lightweight frontmost app / window context before recording starts
         let ctx = DictionaryStore.captureFrontmostContext()
         currentFrontmostApp = ctx.appName
+        currentFrontmostBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         currentHotwordSnapshot = DictionaryStore.shared.buildHotwordSnapshot(
             frontmostApp: ctx.appName,
             windowTitle: ctx.windowTitle
@@ -485,7 +515,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stopRecordingAndTranscribe() {
         let (samples, duration) = recorder.stop()
         let appNameUsed = currentFrontmostApp
+        let bundleIdUsed = currentFrontmostBundleId
         let hotwordSnap = currentHotwordSnapshot
+        let activeVariantId = engine.activeVariantId
 
         if duration < 0.22 || samples.count < 3000 {
             let shortMetrics = AudioProcessor.analyze(samples, sampleRate: 16000)
@@ -514,7 +546,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 metrics: m,
                 dropReason: reason,
                 frontmostApp: appNameUsed,
-                modelVariant: Qwen3ASREngine.modelVariant
+                modelVariant: activeVariantId
             )
             state.engineStatus = engine.isLoaded ? .ready : .standby
             updateStatusBarIcon(state: state.engineStatus)
@@ -530,19 +562,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let modeUsed = currentTriggerModeLabel
         let langUsed = state.language
+        let llmEnabled = state.llmCorrectionEnabled
+        let llmModelUsed = state.llmModel
 
         engine.transcribe(samples: samples, sampleRate: 16000, hotwordSnapshot: hotwordSnap) { [weak self] rawText, elapsed, metrics in
             guard let self = self else { return }
-            self.isTranscribing = false
-            self.state.engineStatus = .ready
-            self.updateStatusBarIcon(state: .ready)
-            self.scheduleIdleUnload()
 
             guard let raw = rawText, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 VoxtypeLogger.shared.log(String(
                     format: "Transcribe returned empty: durationSec=%.2f peakDb=%.1f rmsDb=%.1f noiseFloorDb=%.1f agcGainDb=%.1f",
                     duration, metrics.peakDb, metrics.rmsDb, metrics.noiseFloorDb, metrics.agcGainDb
                 ))
+                self.isTranscribing = false
+                self.state.engineStatus = .ready
+                self.updateStatusBarIcon(state: .ready)
+                self.scheduleIdleUnload()
                 self.hud.show(.hidden)
                 return
             }
@@ -554,37 +588,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 dictionaryTargets: hotwordSnap?.terms
             )
             if cleaned.isEmpty {
+                self.isTranscribing = false
+                self.state.engineStatus = .ready
+                self.updateStatusBarIcon(state: .ready)
+                self.scheduleIdleUnload()
                 self.hud.show(.hidden)
                 return
             }
 
-            let inferMs = Int(elapsed * 1000)
-            let entryId = UUID()
-            HistoryStore.shared.add(
-                id: entryId,
-                text: cleaned,
-                rawText: raw,
-                durationSec: duration,
-                inferMs: inferMs,
-                language: langUsed,
-                mode: modeUsed,
-                peakDb: metrics.peakDb,
-                rmsDb: metrics.rmsDb,
-                noiseFloorDb: metrics.noiseFloorDb,
-                agcGainDb: metrics.agcGainDb,
-                frontmostApp: appNameUsed,
-                hotwordSnapshot: hotwordSnap?.terms,
-                modelVariant: Qwen3ASREngine.modelVariant
-            )
-            AudioCacheStore.shared.store(id: entryId, samples: samples, sampleRate: 16000)
+            let finalize: (String, Bool, String?) -> Void = { [weak self] finalText, postCorrected, llmText in
+                guard let self else { return }
+                self.isTranscribing = false
+                self.state.engineStatus = .ready
+                self.updateStatusBarIcon(state: .ready)
+                self.scheduleIdleUnload()
 
-            let outcome = PasteInjector.injectText(cleaned, keepInClipboard: self.state.keepInClipboard)
+                let inferMs = Int(elapsed * 1000)
+                let entryId = UUID()
+                HistoryStore.shared.add(
+                    id: entryId,
+                    text: finalText,
+                    rawText: raw,
+                    durationSec: duration,
+                    inferMs: inferMs,
+                    language: langUsed,
+                    mode: modeUsed,
+                    peakDb: metrics.peakDb,
+                    rmsDb: metrics.rmsDb,
+                    noiseFloorDb: metrics.noiseFloorDb,
+                    agcGainDb: metrics.agcGainDb,
+                    frontmostApp: appNameUsed,
+                    hotwordSnapshot: hotwordSnap?.terms,
+                    modelVariant: self.engine.activeVariantId,
+                    postCorrected: postCorrected ? true : nil,
+                    llmText: llmText
+                )
+                AudioCacheStore.shared.store(id: entryId, samples: samples, sampleRate: 16000)
 
-            switch outcome {
-            case .pasted:
-                self.hud.show(.done)
-            case .copiedOnly:
-                self.hud.show(.notice("已复制 · ⌘V 粘贴"))
+                let outcome = PasteInjector.injectText(finalText, keepInClipboard: self.state.keepInClipboard)
+
+                switch outcome {
+                case .pasted:
+                    self.hud.show(.done)
+                case .copiedOnly:
+                    self.hud.show(.notice("已复制 · ⌘V 粘贴"))
+                }
+            }
+
+            if llmEnabled {
+                LLMCorrector.shared.correct(
+                    cleanText: cleaned,
+                    enabled: true,
+                    model: llmModelUsed,
+                    frontmostApp: appNameUsed,
+                    bundleId: bundleIdUsed,
+                    hotwordTerms: hotwordSnap?.terms ?? []
+                ) { llmResult in
+                    finalize(llmResult.finalText, llmResult.postCorrected, llmResult.llmText)
+                }
+            } else {
+                finalize(cleaned, false, nil)
             }
         }
     }
@@ -631,8 +694,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func selectModelVariant(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let variant = ASRModelVariant(rawValue: raw) {
+            state.preferredModelVariant = variant
+        }
+    }
+
     @objc private func toggleFillers() {
         state.removeFillers.toggle()
+    }
+
+    @objc private func toggleLLMCorrection() {
+        state.llmCorrectionEnabled.toggle()
     }
 
     @objc private func toggleKeepClipboard() {
@@ -659,6 +732,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quitApp() {
         NSApp.terminate(nil)
     }
+}
+
+// Lightweight headless benchmark mode: `Voxtype --bench-wav <16kHz-mono-pcm16.wav>`
+// Compares installed Qwen3-ASR 4-bit vs 8-bit using the exact production MLX Metal engine
+// without touching UI, hotkeys, history, or secrets.
+private func runHeadlessBenchmark(wavPath: String) -> Never {
+    let url = URL(fileURLWithPath: wavPath)
+    guard let audioFile = try? AVAudioFile(forReading: url),
+          let buf = AVAudioPCMBuffer(
+              pcmFormat: audioFile.processingFormat,
+              frameCapacity: AVAudioFrameCount(audioFile.length)
+          ),
+          (try? audioFile.read(into: buf)) != nil,
+          let ch = buf.floatChannelData?[0] else {
+        print("BENCH_ERR: failed to read wav \(wavPath)")
+        exit(1)
+    }
+    let count = Int(buf.frameLength)
+    let sr = Int(audioFile.processingFormat.sampleRate)
+    let samples = Array(UnsafeBufferPointer(start: ch, count: count))
+    let dur = Double(count) / Double(max(1, sr))
+    print(String(format: "BENCH_AUDIO durationSec=%.2f sampleRate=%d samples=%d", dur, sr, count))
+
+    for variant in [ASRModelVariant.qwen3_4bit, ASRModelVariant.qwen3_8bit] {
+        guard let root = Qwen3ASREngine.modelsRootDirectory() else { continue }
+        let dir = root.appendingPathComponent(variant.folderName, isDirectory: true)
+        guard Qwen3ASREngine.isValidModelDirectory(dir) else {
+            print("BENCH_SKIP \(variant.rawValue)")
+            continue
+        }
+        let eng = Qwen3ASREngine()
+        let loadSema = DispatchSemaphore(value: 0)
+        var loadMs = -1
+        var loadErr: Error?
+        eng.configureAndLoad(modelDir: dir, variant: variant, language: "auto") { res in
+            switch res {
+            case .success(let t): loadMs = Int(t * 1000)
+            case .failure(let e): loadErr = e
+            }
+            loadSema.signal()
+        }
+        while loadSema.wait(timeout: .now()) == .timedOut {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        if let loadErr {
+            print("BENCH_ERR \(variant.rawValue) load failed: \(loadErr.localizedDescription)")
+            continue
+        }
+
+        // Warmup + 3 timed runs
+        var timesMs: [Int] = []
+        var lastText = ""
+        for run in 0..<4 {
+            let tSema = DispatchSemaphore(value: 0)
+            var outText = ""
+            var elapsed: TimeInterval = 0
+            eng.transcribe(samples: samples, sampleRate: sr) { text, t, _ in
+                outText = text ?? ""
+                elapsed = t
+                tSema.signal()
+            }
+            while tSema.wait(timeout: .now()) == .timedOut {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            if run > 0 {
+                timesMs.append(Int(elapsed * 1000))
+            }
+            lastText = outText
+        }
+        timesMs.sort()
+        let medianMs = timesMs[timesMs.count / 2]
+        let rtf = Double(medianMs) / max(1.0, dur * 1000.0)
+        var info = mach_task_basic_info()
+        var infoCount = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+        let kerr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &infoCount)
+            }
+        }
+        let rssMB = (kerr == KERN_SUCCESS) ? Int(info.resident_size / (1024 * 1024)) : -1
+        print(String(
+            format: "BENCH %@ loadMs=%d inferMs=%@ medianMs=%d rtf=%.3f rssMB=%d outLen=%d",
+            variant.rawValue, loadMs, "\(timesMs)", medianMs, rtf, rssMB, lastText.count
+        ))
+        eng.unload()
+    }
+    exit(0)
+}
+
+if let idx = CommandLine.arguments.firstIndex(of: "--bench-wav"), idx + 1 < CommandLine.arguments.count {
+    runHeadlessBenchmark(wavPath: CommandLine.arguments[idx + 1])
 }
 
 let app = NSApplication.shared

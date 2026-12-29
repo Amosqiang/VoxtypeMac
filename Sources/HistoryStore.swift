@@ -18,6 +18,8 @@ struct TranscriptEntry: Codable, Identifiable {
     let frontmostApp: String?
     let hotwordSnapshot: [String]?
     let modelVariant: String?
+    let postCorrected: Bool?
+    let llmText: String?
     var correctedText: String?
 
     init(id: UUID,
@@ -35,6 +37,8 @@ struct TranscriptEntry: Codable, Identifiable {
          frontmostApp: String? = nil,
          hotwordSnapshot: [String]? = nil,
          modelVariant: String? = nil,
+         postCorrected: Bool? = nil,
+         llmText: String? = nil,
          correctedText: String? = nil) {
         self.id = id
         self.timestamp = timestamp
@@ -51,6 +55,8 @@ struct TranscriptEntry: Codable, Identifiable {
         self.frontmostApp = frontmostApp
         self.hotwordSnapshot = hotwordSnapshot
         self.modelVariant = modelVariant
+        self.postCorrected = postCorrected
+        self.llmText = llmText
         self.correctedText = correctedText
     }
 }
@@ -91,6 +97,8 @@ final class HistoryStore {
              frontmostApp: String? = nil,
              hotwordSnapshot: [String]? = nil,
              modelVariant: String? = nil,
+             postCorrected: Bool? = nil,
+             llmText: String? = nil,
              correctedText: String? = nil) -> TranscriptEntry {
         let entry = TranscriptEntry(
             id: id,
@@ -108,6 +116,8 @@ final class HistoryStore {
             frontmostApp: frontmostApp,
             hotwordSnapshot: hotwordSnapshot,
             modelVariant: modelVariant,
+            postCorrected: postCorrected,
+            llmText: llmText,
             correctedText: correctedText
         )
         entries.insert(entry, at: 0)

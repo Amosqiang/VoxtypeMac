@@ -349,5 +349,186 @@ do {
     print("FAIL: unexpected error: \(error)")
 }
 
+// MARK: - 7. LLMCorrector Guardrails, Privacy, Key Resolution & Mock Timeout
+final class MockLLMURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    nonisolated(unsafe) static var delaySeconds: TimeInterval = 0
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let delay = Self.delaySeconds
+        let handler = Self.handler
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+            guard let handler else { return }
+            do {
+                let (resp, data) = try handler(self.request)
+                self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+do {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("voxtype_llm_test_\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let secretsURL = tmpDir.appendingPathComponent("secrets.json")
+    try #"{"deepseek_api_key":"test-file-key-placeholder"}"#.data(using: .utf8)!.write(to: secretsURL)
+
+    let mockConfig = URLSessionConfiguration.ephemeral
+    mockConfig.protocolClasses = [MockLLMURLProtocol.self]
+    let mockSession = URLSession(configuration: mockConfig)
+
+    var cfg = LLMCorrectionConfig()
+    cfg.endpointURL = URL(string: "https://mock.deepseek.local/chat/completions")!
+    cfg.timeoutSeconds = 0.25
+    cfg.secretsFileURL = secretsURL
+    let corrector = LLMCorrector(config: cfg, session: mockSession)
+
+    // 7a. Key resolution precedence: env overrides secrets file; missing file returns nil
+    assertEqual(corrector.resolveAPIKey(environment: [:]), "test-file-key-placeholder", "reads key from secrets file")
+    assertEqual(corrector.resolveAPIKey(environment: ["DEEPSEEK_API_KEY": "env-key-placeholder"]), "env-key-placeholder", "env key overrides file")
+    var missingCfg = cfg
+    missingCfg.secretsFileURL = tmpDir.appendingPathComponent("does_not_exist.json")
+    let missingCorrector = LLMCorrector(config: missingCfg, session: mockSession)
+    assertTrue(missingCorrector.resolveAPIKey(environment: [:]) == nil, "missing secrets file returns nil")
+
+    // 7b. Privacy & trigger policy checks
+    assertEqual(
+        corrector.evaluateTriggerPolicy(cleanText: "我在用 Redis 看书", enabled: true, frontmostApp: "1Password", bundleId: "com.1password.1password", isSecureField: false),
+        "sensitive_app",
+        "1Password skipped"
+    )
+    assertEqual(
+        corrector.evaluateTriggerPolicy(cleanText: "我在用 Redis 看书", enabled: true, frontmostApp: "钥匙串访问", bundleId: "com.apple.keychainaccess", isSecureField: false),
+        "sensitive_app",
+        "Keychain skipped"
+    )
+    assertEqual(
+        corrector.evaluateTriggerPolicy(cleanText: "我在用 Redis 看书", enabled: true, frontmostApp: "Safari", bundleId: "com.apple.Safari", isSecureField: true),
+        "secure_field",
+        "secure password field skipped"
+    )
+    assertEqual(
+        corrector.evaluateTriggerPolicy(cleanText: "好的", enabled: true, frontmostApp: "Orca", bundleId: nil, isSecureField: false),
+        "too_short",
+        "short filler phrase skipped"
+    )
+    assertEqual(
+        corrector.evaluateTriggerPolicy(cleanText: "我在用 Redis 同步 Kindle 和 Oracle 的对话", enabled: true, frontmostApp: "Orca", bundleId: nil, isSecureField: false),
+        nil,
+        "mixed Chinese-English triggers LLM"
+    )
+
+    // 7c. Guardrails: valid corrections pass
+    let g1 = corrector.validateOutput(
+        rawOutput: "我在用 Readest 同步 Kindle 和 Orca 的对话",
+        against: "我在用 Redis 同步 Kindle 和 Oracle 的对话"
+    )
+    assertTrue(g1.accepted, "Redis->Readest & Oracle->Orca accepted")
+
+    let g2 = corrector.validateOutput(
+        rawOutput: "```text\nPlease finish Codex on time today\n```",
+        against: "Please finish codexontime today"
+    )
+    assertTrue(g2.accepted, "codexontime fix accepted after stripping code fence")
+    assertEqual(g2.cleanedOutput, "Please finish Codex on time today", "code fence stripped cleanly")
+
+    let gQuote = corrector.validateOutput(
+        rawOutput: "\"我在用 Readest 看电子书\"",
+        against: "我在用 Redis 看电子书"
+    )
+    assertTrue(gQuote.accepted && gQuote.cleanedOutput == "我在用 Readest 看电子书", "wrapping quotes stripped")
+
+    // 7d. Guardrails: reject length ratio violations & hallucinated answers
+    let gTooShort = corrector.validateOutput(rawOutput: "你好", against: "我在用 Redis 同步 Kindle 和 Oracle 的对话")
+    assertTrue(!gTooShort.accepted, "truncated output rejected by length ratio")
+
+    let gTooLong = corrector.validateOutput(
+        rawOutput: "这是一个非常非常长的回答，完全不是原始语音转写的内容，而是模型擅自扩写了整整一句话并且解释了原因。",
+        against: "我在用 Redis 同步 Kindle 的对话"
+    )
+    assertTrue(!gTooLong.accepted, "expanded output rejected by length ratio")
+
+    let gOffTopic = corrector.validateOutput(
+        rawOutput: "你好！我可以帮你同步 Kindle 和 Readest 的数据。",
+        against: "我在用 Redis 同步 Kindle 和 Oracle 的对话"
+    )
+    assertTrue(!gOffTopic.accepted, "hallucinated answer rejected by similarity")
+
+    // 7e. End-to-end mock async call: normal success
+    MockLLMURLProtocol.delaySeconds = 0.01
+    MockLLMURLProtocol.handler = { req in
+        if let bodyData = req.httpBody,
+           let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+           let thinking = obj["thinking"] as? [String: Any],
+           let thinkingType = thinking["type"] as? String {
+            assertEqual(thinkingType, "disabled", "deepseek-flash sends thinking=disabled")
+        }
+        let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let body = #"{"choices":[{"message":{"content":"我在用 Readest 同步 Kindle 和 Orca 的对话"}}],"usage":{"prompt_tokens":120,"prompt_cache_hit_tokens":96}}"#.data(using: .utf8)!
+        return (resp, body)
+    }
+    var mockResult: LLMCorrectionResult?
+    let sema1 = DispatchSemaphore(value: 0)
+    corrector.correct(
+        cleanText: "我在用 Redis 同步 Kindle 和 Oracle 的对话",
+        enabled: true,
+        frontmostApp: "Orca",
+        bundleId: "com.orca.app",
+        isSecureField: false,
+        hotwordTerms: ["Orca", "Readest", "Kindle"]
+    ) { res in
+        mockResult = res
+        sema1.signal()
+    }
+    let deadline1 = Date().addingTimeInterval(1.0)
+    while mockResult == nil && Date() < deadline1 {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    assertTrue(mockResult?.postCorrected == true && mockResult?.changed == true, "mock LLM success sets postCorrected & changed")
+    assertEqual(mockResult?.finalText, "我在用 Readest 同步 Kindle 和 Orca 的对话", "mock LLM returns corrected text")
+    assertEqual(mockResult?.cacheHitTokens, 96, "cache hit tokens parsed")
+
+    // 7f. End-to-end mock async call: timeout falls back gracefully
+    MockLLMURLProtocol.delaySeconds = 0.6
+    var timeoutResult: LLMCorrectionResult?
+    corrector.correct(
+        cleanText: "我在用 Redis 同步 Kindle 和 Oracle 的对话",
+        enabled: true,
+        frontmostApp: "Orca",
+        bundleId: "com.orca.app",
+        isSecureField: false,
+        hotwordTerms: ["Orca", "Readest"]
+    ) { res in
+        timeoutResult = res
+    }
+    let deadline2 = Date().addingTimeInterval(1.0)
+    while timeoutResult == nil && Date() < deadline2 {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    assertTrue(timeoutResult?.postCorrected == false, "timeout does not mark postCorrected")
+    assertEqual(timeoutResult?.reason, "timeout", "timeout reason recorded")
+    assertEqual(timeoutResult?.finalText, "我在用 Redis 同步 Kindle 和 Oracle 的对话", "timeout falls back to original text")
+    _ = sema1
+
+    // 7g. Fixed system prompt stays static & glossary goes in user message
+    let msg = corrector.buildUserMessage(cleanText: "hello", frontmostApp: "Orca", hotwordTerms: ["Orca", "Readest"])
+    assertTrue(msg.contains("App: Orca") && msg.contains("Terms: Orca, Readest"), "user message carries dynamic context")
+    assertTrue(!LLMCorrector.fixedSystemPrompt.contains("Orca"), "system prompt stays fixed for caching")
+} catch {
+    failedCount += 1
+    print("FAIL: LLMCorrector test error: \(error)")
+}
+
 print("\nTests finished: \(passedCount) passed, \(failedCount) failed")
 exit(failedCount == 0 ? 0 : 1)

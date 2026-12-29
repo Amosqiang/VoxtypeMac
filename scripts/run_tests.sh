@@ -17,6 +17,7 @@ swiftc \
   Sources/AudioProcessor.swift \
   Sources/HistoryStore.swift \
   Sources/AudioCacheStore.swift \
+  Sources/LLMCorrector.swift \
   Tests/main.swift
 
 "$TMP_BIN"
